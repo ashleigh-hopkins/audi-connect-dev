@@ -454,6 +454,7 @@ class AudiCLI:
         seat_rl: bool = False,
         seat_rr: bool = False,
         climatisation_at_unlock: bool = False,
+        climatisation_mode: str = "comfort",
     ):
         """Start climate control with advanced settings."""
         print(f"Starting climate control for {vin}...")
@@ -461,6 +462,7 @@ class AudiCLI:
         print(f"Glass Heating: {glass_heating}")
         print(f"Seat Heating - FL:{seat_fl} FR:{seat_fr} RL:{seat_rl} RR:{seat_rr}")
         print(f"Climatisation at Unlock: {climatisation_at_unlock}")
+        print(f"Climatisation mode: {climatisation_mode}")
 
         result = await self.account.start_climate_control(
             vin,
