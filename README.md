@@ -98,6 +98,27 @@ python audi_cli.py -u your.email@example.com -p your_password -c DE --spin 1234
 
 ## Usage
 
+### Authentication
+
+Audi enforces **Play Integrity attestation** on the password login for
+European and Canadian accounts, so the legacy username/password flow is
+rejected there with `invalid assertion headers`. Use the interactive
+`auth` command once to obtain a refresh token:
+
+```bash
+python audi_cli.py auth
+```
+
+This performs the OAuth Device Authorization Grant (RFC 8628):
+
+1. Audi returns a verification URL and a user code.
+2. Open the URL in a browser, sign in with your Audi account, and approve.
+3. The CLI polls Audi and, on success, saves a `refresh_token` to `config.json`.
+
+All subsequent commands use the stored refresh token (no Play Integrity
+required), so they run unattended again (cron, scripts, etc.). If the
+token ever becomes invalid, re-run `auth`.
+
 ### Basic Commands
 
 #### List all vehicles
@@ -218,7 +239,10 @@ python audi_cli.py --help
 
 - **Never commit credentials**: Always use `config.json` (which is gitignored) or environment variables
 - **S-PIN Security**: Your S-PIN is required for security-critical operations like lock/unlock
-- **Token Storage**: Authentication tokens are stored temporarily in memory only
+- **Token Storage**: Authentication tokens are kept in memory during a run.
+  The interactive `auth` command persists the resulting `refresh_token` to
+  `config.json` (which is gitignored) so subsequent runs can reuse it.
+  Rotated refresh tokens are written back to the same file automatically.
 - **Rate Limiting**: The CLI includes built-in throttling protection to prevent account suspension
 
 ## Troubleshooting
@@ -243,6 +267,12 @@ python audi_cli.py --help
 4. **SSL/Certificate errors**
    - Update your Python certificates: `pip install --upgrade certifi`
    - Check your system time is correct
+
+5. **European / Canadian accounts: password login rejected**
+   - Audi enforces Play Integrity attestation on the password login for EU
+     and CA accounts; the CLI reports `invalid assertion headers`.
+   - Run `python audi_cli.py auth` once to obtain a refresh token via the
+     Device Authorization Grant, then keep using the other commands as before.
 
 ## Contributing
 
