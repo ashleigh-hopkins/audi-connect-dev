@@ -15,7 +15,6 @@ import json
 import logging
 import argparse
 import os
-import time
 from typing import Optional, Any, Dict
 import aiohttp
 
@@ -30,60 +29,6 @@ from custom_components.audiconnect.audi_connect_account import AudiConnectAccoun
 # Setup logging
 logging.basicConfig(level=logging.WARNING)
 logger = logging.getLogger(__name__)
-
-
-class SafeAudiConnectAccount(AudiConnectAccount):
-    """Extended AudiConnectAccount that doesn't retry on throttling errors."""
-    
-    async def login(self):
-        """Override login to stop retrying on throttling errors."""
-        for i in range(self._connect_retries):
-            try:
-                self._loggedin = await self.try_login(i == self._connect_retries - 1)
-                if self._loggedin is True:
-                    self._logintime = time.time()
-                    break
-            except Exception as e:
-                error_msg = str(e)
-                # Check for throttling errors
-                if 'throttled' in error_msg.lower() or 'error=login.error.throttled' in error_msg:
-                    logger.error("LOGIN: Account is throttled. Please wait before trying again.")
-                    logger.error(f"Error message: {error_msg}")
-                    # Don't retry on throttling
-                    return False
-                # For other errors, continue with normal retry logic
-                if i < self._connect_retries - 1:
-                    logger.error(
-                        "LOGIN: Login to Audi service failed, trying again in %d seconds",
-                        self._connect_delay
-                    )
-                    await asyncio.sleep(self._connect_delay)
-                else:
-                    logger.error(
-                        "LOGIN: Failed to log in to the Audi service: %s."
-                        "You may need to open the myAudi app, or log in via a web browser, to accept updated terms and conditions.",
-                        error_msg,
-                    )
-        return self._loggedin
-    
-    async def try_login(self, logError):
-        """Override to propagate exceptions for throttling detection."""
-        try:
-            logger.debug("LOGIN: Requesting login to Audi service...")
-            await self._audi_service.login(self._username, self._password, False)
-            logger.debug("LOGIN: Login to Audi service successful")
-            return True
-        except Exception as exception:
-            # Propagate the exception so we can check for throttling
-            if 'throttled' in str(exception).lower():
-                raise exception
-            if logError is True:
-                logger.error(
-                    "LOGIN: Failed to log in to the Audi service: %s."
-                    "You may need to open the myAudi app, or log in via a web browser, to accept updated terms and conditions.",
-                    str(exception),
-                )
-            return False
 
 
 def load_config(config_file: str = "config.json") -> Optional[Dict[str, Any]]:
@@ -108,6 +53,9 @@ class AudiCLI:
         spin: Optional[str] = None,
         api_level: int = 0,
         debug: bool = False,
+        refresh_token: Optional[str] = None,
+        config_file: str = "config.json",
+        skip_login: bool = False,
     ):
         self.username = username
         self.password = password
@@ -117,6 +65,9 @@ class AudiCLI:
         self.session = None
         self.account = None
         self.debug = debug
+        self.refresh_token = refresh_token
+        self.config_file = config_file
+        self.skip_login = skip_login
 
         if debug:
             logging.getLogger().setLevel(logging.DEBUG)
@@ -125,15 +76,18 @@ class AudiCLI:
     async def __aenter__(self):
         """Async context manager entry."""
         self.session = aiohttp.ClientSession()
-        self.account = SafeAudiConnectAccount(
+        self.account = AudiConnectAccount(
             session=self.session,
             username=self.username,
             password=self.password,
             country=self.country,
             spin=self.spin,
             api_level=self.api_level,
+            refresh_token=self.refresh_token,
         )
-        await self.account.login()
+        self.account.set_refresh_token_listener(self._persist_refresh_token)
+        if not self.skip_login:
+            await self.account.login()
         return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
@@ -141,11 +95,71 @@ class AudiCLI:
         if self.session:
             await self.session.close()
 
+    def _persist_refresh_token(self, refresh_token: str) -> None:
+        """Persist a (possibly rotated) IDK refresh token back to config.json."""
+        if not refresh_token or refresh_token == self.refresh_token:
+            return
+        self.refresh_token = refresh_token
+        config = load_config(self.config_file) or {}
+        config["refresh_token"] = refresh_token
+        try:
+            with open(self.config_file, "w") as f:
+                json.dump(config, f, indent=2)
+            logger.debug("Refresh token persisted to %s", self.config_file)
+        except Exception as e:
+            logger.warning(f"Failed to persist refresh token: {e}")
+
     def print_json(self, data: Any, title: str = ""):
         """Pretty print JSON data."""
         if title:
             print(f"\n=== {title} ===")
         print(json.dumps(data, indent=2, sort_keys=True, default=str))
+
+    async def run_device_auth(self):
+        """Interactive Device Authorization Grant (RFC 8628) login.
+
+        Audi enforces Play Integrity attestation on the password login for
+        European accounts, so the legacy username/password flow can no longer
+        complete. This requests a device code that the user approves in a
+        browser; on success the resulting refresh token is persisted to
+        config.json and reused for all subsequent (non-interactive) runs.
+        """
+        print("Requesting device authorization code from Audi ...")
+        response = await self.account.request_device_code()
+        device_code = response["device_code"]
+        uri = response.get("verification_uri_complete") or response.get(
+            "verification_uri"
+        )
+        user_code = response.get("user_code")
+
+        print("\n=== Audi Connect Device Authorization ===")
+        print(f"Open this URL in your browser and log in with your Audi account:")
+        print(f"  {uri}")
+        if user_code:
+            print(f"User code (if asked): {user_code}")
+        print("\nWaiting for approval ... (Ctrl+C to abort)\n")
+
+        while True:
+            status = await self.account.poll_device_token(device_code)
+            if status == "ok":
+                break
+            if status in ("authorization_pending", "slow_down"):
+                await asyncio.sleep(5)
+                continue
+            if status == "expired":
+                print("ERROR: Device code expired. Please restart 'auth'.")
+                return False
+            if status == "denied":
+                print("ERROR: Authorization was denied.")
+                return False
+            print(f"ERROR: Unexpected response: {status}")
+            return False
+
+        self._persist_refresh_token(self.account.refresh_token)
+        print("Login successful.")
+        if self.account.refresh_token:
+            print(f"Refresh token saved to {self.config_file}")
+        return True
 
     def print_vehicle_summary(self, vehicle):
         """Print a summary of vehicle information."""
@@ -454,6 +468,7 @@ class AudiCLI:
         seat_rl: bool = False,
         seat_rr: bool = False,
         climatisation_at_unlock: bool = False,
+        climatisation_mode: str = "comfort",
     ):
         """Start climate control with advanced settings."""
         print(f"Starting climate control for {vin}...")
@@ -461,6 +476,7 @@ class AudiCLI:
         print(f"Glass Heating: {glass_heating}")
         print(f"Seat Heating - FL:{seat_fl} FR:{seat_fr} RL:{seat_rl} RR:{seat_rr}")
         print(f"Climatisation at Unlock: {climatisation_at_unlock}")
+        print(f"Climatisation mode: {climatisation_mode}")
 
         result = await self.account.start_climate_control(
             vin,
@@ -472,6 +488,7 @@ class AudiCLI:
             seat_rl,
             seat_rr,
             climatisation_at_unlock,
+            climatisation_mode,
         )
 
         if result:
@@ -636,6 +653,9 @@ def create_parser():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
+  # One-time interactive login (European accounts): saves a refresh token
+  python audi_cli.py auth
+
   # Using config.json (default)
   python audi_cli.py list-vehicles
   python audi_cli.py status wauzzzfz8rp006234
@@ -674,6 +694,13 @@ Examples:
 
     # Commands
     subparsers = parser.add_subparsers(dest="command", help="Available commands")
+
+    # Device authorization (interactive, one-time)
+    subparsers.add_parser(
+        "auth",
+        help="Interactive browser login (Device Authorization Grant). "
+        "Required once for European accounts; saves a refresh token to config.json.",
+    )
 
     # List vehicles
     list_parser = subparsers.add_parser("list-vehicles", help="List all vehicles")
@@ -805,11 +832,20 @@ async def main():
     country = args.country if hasattr(args, 'country') and args.country else (config.get('country') if config else None)
     spin = args.spin if hasattr(args, 'spin') and args.spin else (config.get('spin') if config else None)
     api_level = args.api_level if hasattr(args, 'api_level') and args.api_level is not None else (config.get('api_level', 0) if config else 0)
-    
-    # Check if we have required credentials
-    if not username or not password or not country:
-        print("ERROR: Missing required credentials. Please provide username, password, and country")
-        print("       either via command-line arguments or in config.json")
+    refresh_token = config.get('refresh_token') if config else None
+
+    is_auth_command = args.command == "auth"
+
+    # Check required credentials. The interactive 'auth' command only needs
+    # country (it uses the Device Authorization Grant, not username/password).
+    if not country:
+        print("ERROR: Missing country. Please provide it via -c or in config.json")
+        parser.print_help()
+        return
+    if not is_auth_command and (not username or not password) and not refresh_token:
+        print("ERROR: Missing required credentials. Please provide username and password")
+        print("       via command-line arguments or in config.json, or run 'auth' once")
+        print("       to obtain a refresh token.")
         parser.print_help()
         return
     
@@ -820,6 +856,7 @@ async def main():
         print(f"Country: {country}")
         print(f"API Level: {api_level}")
         print(f"S-PIN configured: {'Yes' if spin else 'No'}")
+        print(f"Refresh token: {'Yes' if refresh_token else 'No'}")
         print()
 
     try:
@@ -830,9 +867,15 @@ async def main():
             spin=spin,
             api_level=api_level,
             debug=args.debug,
+            refresh_token=refresh_token,
+            config_file=args.config,
+            skip_login=is_auth_command,
         ) as cli:
             # Route commands
-            if args.command == "list-vehicles":
+            if args.command == "auth":
+                await cli.run_device_auth()
+
+            elif args.command == "list-vehicles":
                 json_output = getattr(args, 'json', False)
                 await cli.list_vehicles(raw=args.raw, json_output=json_output)
 
